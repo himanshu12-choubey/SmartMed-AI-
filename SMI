@@ -1,0 +1,380 @@
+
+!pip -q install streamlit pyngrok pytesseract rapidfuzz requests
+!apt-get -qq install -y tesseract-ocr
+
+import os
+import re
+import json
+import requests
+import pytesseract
+import streamlit as st
+
+from PIL import Image
+from rapidfuzz import process, fuzz
+from google.colab import files
+from IPython.display import display
+
+print("SMARTMED AI - INITIALIZING...")
+
+MEDICINES = {
+    "paracetamol": {
+        "generic_name": "Paracetamol",
+        "category": "Analgesic / Antipyretic",
+        "purpose": "Used for pain and fever relief."
+    },
+    "acetaminophen": {
+        "generic_name": "Acetaminophen",
+        "category": "Analgesic / Antipyretic",
+        "purpose": "Used for pain and fever relief."
+    },
+    "ibuprofen": {
+        "generic_name": "Ibuprofen",
+        "category": "NSAID",
+        "purpose": "Used for pain, fever and inflammation."
+    },
+    "cetirizine": {
+        "generic_name": "Cetirizine",
+        "category": "Antihistamine",
+        "purpose": "Used for allergy symptom relief."
+    },
+    "amoxicillin": {
+        "generic_name": "Amoxicillin",
+        "category": "Antibiotic",
+        "purpose": "Used for certain bacterial infections."
+    },
+    "azithromycin": {
+        "generic_name": "Azithromycin",
+        "category": "Antibiotic",
+        "purpose": "Used for certain bacterial infections."
+    },
+    "metformin": {
+        "generic_name": "Metformin",
+        "category": "Antidiabetic",
+        "purpose": "Used in the management of type 2 diabetes."
+    },
+    "omeprazole": {
+        "generic_name": "Omeprazole",
+        "category": "Proton Pump Inhibitor",
+        "purpose": "Reduces stomach acid production."
+    },
+    "pantoprazole": {
+        "generic_name": "Pantoprazole",
+        "category": "Proton Pump Inhibitor",
+        "purpose": "Reduces stomach acid production."
+    },
+    "aspirin": {
+        "generic_name": "Aspirin",
+        "category": "NSAID / Antiplatelet",
+        "purpose": "Has pain-relieving and antiplatelet uses."
+    },
+    "diclofenac": {
+        "generic_name": "Diclofenac",
+        "category": "NSAID",
+        "purpose": "Used for pain and inflammation."
+    },
+    "loratadine": {
+        "generic_name": "Loratadine",
+        "category": "Antihistamine",
+        "purpose": "Used for allergy symptom relief."
+    },
+    "dolo 650": {
+        "generic_name": "Dolo 650",
+        "category": "Paracetamol brand",
+        "purpose": "Brand containing paracetamol; verify the pack."
+    },
+    "crocin": {
+        "generic_name": "Crocin",
+        "category": "Medicine brand",
+        "purpose": "Some Crocin products contain paracetamol; verify formulation."
+    },
+    "calpol": {
+        "generic_name": "Calpol",
+        "category": "Medicine brand",
+        "purpose": "Some Calpol products contain paracetamol; verify formulation."
+    }
+}
+
+# ==============================================================
+# 2. OCR ENGINE
+# ==============================================================
+
+def extract_text(image):
+
+    image = image.convert("RGB")
+
+    # Enlarge image to improve OCR
+    image = image.resize(
+        (image.width * 2, image.height * 2)
+    )
+
+    text = pytesseract.image_to_string(
+        image,
+        config="--psm 6"
+    )
+
+    return text
+
+def clean_text(text):
+
+    text = text.lower()
+
+    text = re.sub(
+        r"[^a-z0-9\s]",
+        " ",
+        text
+    )
+
+    return re.sub(r"\s+", " ", text).strip()
+
+def detect_medicine(text):
+
+    cleaned = clean_text(text)
+
+    # Exact phrase detection
+    exact_matches = []
+
+    for medicine in MEDICINES:
+
+        if re.search(
+            r"(?<![a-z0-9])" +
+            re.escape(medicine) +
+            r"(?![a-z0-9])",
+            cleaned
+        ):
+            exact_matches.append(medicine)
+
+    if exact_matches:
+        return exact_matches[0], 100
+
+    # Fuzzy matching individual OCR words
+    words = cleaned.split()
+
+    candidates = []
+
+    for i in range(len(words)):
+
+        candidates.append(words[i])
+
+        if i + 1 < len(words):
+            candidates.append(
+                words[i] + " " + words[i + 1]
+            )
+
+    best_match = None
+    best_score = 0
+
+    for candidate in candidates:
+
+        result = process.extractOne(
+            candidate,
+            MEDICINES.keys(),
+            scorer=fuzz.ratio
+        )
+
+        if result:
+
+            name, score, _ = result
+
+            if score > best_score:
+                best_match = name
+                best_score = score
+
+    if best_score >= 90:
+        return best_match, best_score
+
+    return None, best_score
+
+def search_openfda(medicine_name):
+
+    url = "https://api.fda.gov/drug/label.json"
+
+    params = {
+        "search": (
+            'openfda.generic_name:"' +
+            medicine_name +
+            '"'
+        ),
+        "limit": 1
+    }
+
+    try:
+
+        response = requests.get(
+            url,
+            params=params,
+            timeout=12
+        )
+
+        if response.status_code == 200:
+
+            results = response.json().get(
+                "results", []
+            )
+
+            if results:
+
+                item = results[0]
+
+                return {
+                    "brand": item.get(
+                        "openfda", {}
+                    ).get("brand_name", ["Not listed"])[0],
+
+                    "generic": item.get(
+                        "openfda", {}
+                    ).get("generic_name", ["Not listed"])[0],
+
+                    "manufacturer": item.get(
+                        "openfda", {}
+                    ).get("manufacturer_name", ["Not listed"])[0],
+
+                    "indications": item.get(
+                        "indications_and_usage",
+                        ["Not available"]
+                    )[0][:1000]
+                }
+
+    except Exception:
+        pass
+
+    return None
+
+print("\nUPLOAD MEDICINE PACKAGING IMAGE")
+
+uploaded = files.upload()
+
+if not uploaded:
+    raise ValueError("No image uploaded!")
+
+filename = next(iter(uploaded))
+
+image = Image.open(filename)
+
+print("\nIMAGE LOADED SUCCESSFULLY")
+
+display(image)
+
+
+print("\nEXTRACTING MEDICINE TEXT...")
+
+extracted_text = extract_text(image)
+
+print("\nEXTRACTED TEXT:")
+print("-" * 50)
+print(extracted_text)
+
+medicine_name, confidence = detect_medicine(
+    extracted_text
+)
+
+print("\n" + "=" * 50)
+print("          SMARTMED AI RESULTS")
+print("=" * 50)
+
+if medicine_name:
+
+    info = MEDICINES[medicine_name]
+
+    print("\nDetected text match:", info["generic_name"])
+
+    print("Category:", info["category"])
+
+    print("General purpose:", info["purpose"])
+
+    print("Text matching score:", confidence, "%")
+
+    # External FDA lookup
+    print("\nSearching external medicine database...")
+
+    external_info = search_openfda(
+        info["generic_name"]
+    )
+
+    if external_info:
+
+        print("\nPUBLIC FDA DATABASE RESULT")
+
+        print(
+            "Brand:",
+            external_info["brand"]
+        )
+
+        print(
+            "Generic:",
+            external_info["generic"]
+        )
+
+        print(
+            "Manufacturer:",
+            external_info["manufacturer"]
+        )
+
+        print(
+            "Available indication text:",
+            external_info["indications"]
+        )
+
+    else:
+
+        print(
+            "No matching FDA record found. "
+            "This does not mean the medicine is invalid."
+        )
+
+else:
+
+    print("\nMEDICINE NOT IDENTIFIED")
+
+    print(
+        "No sufficiently reliable medicine name "
+        "was found in the extracted text."
+    )
+
+    print(
+        "Try uploading a clearer image of the "
+        "front of the medicine package."
+    )
+
+print("\n" + "=" * 50)
+print("             SAFETY WARNING")
+print("=" * 50)
+
+print("""
+This application is an educational prototype.
+
+OCR and text matching cannot verify:
+- Actual medicine contents
+- Authenticity of packaging
+- Correct dosage or strength
+- Expiry date validity
+- Whether a medicine is safe for a person
+
+Always verify the active ingredient, strength,
+batch and expiry with the original packaging
+and a qualified pharmacist.
+
+Never take medicine based on AI identification.
+""")
+
+results = {
+    "uploaded_image": filename,
+    "extracted_text": extracted_text,
+    "detected_medicine": medicine_name,
+    "text_match_score": confidence
+}
+
+with open(
+    "/content/smartmed_results.json",
+    "w"
+) as f:
+
+    json.dump(
+        results,
+        f,
+        indent=4
+    )
+
+print("\nRESULTS SAVED!")
+files.download("/content/smartmed_results.json")
+
+print("\nSMARTMED AI COMPLETED SUCCESSFULLY!")
